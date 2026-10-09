@@ -21,8 +21,19 @@ via `/api/imports/stage` is offered right after unlock.
 When password mode is first set up on a server that already had accounts, the fullest existing workspace is
 copied into the new one so nothing is lost.
 
+**Close the "first visitor" window (recommended):** set `SITE_PASSWORD` in Railway (6+ characters). On boot the
+server creates the password from it if none exists yet, so a fresh deploy — or one that lost its data because no
+Volume is mounted — never shows the "choose a password" screen to whoever opens it first. It never overwrites a
+password that is already set (change that in the app).
+
 Set `SITE_MODE=accounts` in Railway to get the classic multi-user flow (signup/login, shared workspaces,
 invites, Stripe plans) described below.
+
+### First-run data
+The repo is public, so no task data ships with it or in the Docker image. If the site workspace is empty when
+the password is set or entered, the server first copies the fullest other workspace on the server, then falls
+back to a `seed-import.json` placed next to `server.js` (none is bundled). The easiest way to restore tasks is
+to open the app on a device that still has them: an empty server workspace is filled from that device's copy.
 
 ## Storage: JSON (default) or Postgres
 - **No setup:** uses a JSON file on a Volume at `/data` — fine for personal use and small teams, supports full shared workspaces.
@@ -40,8 +51,9 @@ invites, Stripe plans) described below.
 3. **Add a Volume** for durable storage:
    - Service → **Variables/Settings → Volumes → New Volume**
    - **Mount path:** `/data`  (the server reads `DATA_DIR=/data`, already set in the Dockerfile)
-4. **Set an environment variable** so sessions survive restarts:
-   - `JWT_SECRET` = any long random string (e.g. run `openssl rand -hex 32`)
+4. **Set environment variables:**
+   - `JWT_SECRET` = any long random string (e.g. run `openssl rand -hex 32`) so sessions survive restarts
+   - `SITE_PASSWORD` = the app password (password mode), so nobody else can claim a fresh deploy first
 5. Deploy → **Settings → Networking → Generate Domain** → open `https://…railway.app`.
 6. In the app: **⚙ Settings → ☁ Cloud sync → Create account**. Do the same on your phone with the same email/password — they'll sync live.
 
@@ -133,6 +145,29 @@ Opening that URL while signed in shows an **Import waiting** dialog (workspace p
 3. The server logs `[storage] using Postgres` and creates its tables. Done.
    - If you use the *public* proxy URL instead of the internal one, also set `PGSSL=1`.
 
+## Security
+- **Headers** (every response): Content-Security-Policy (same-origin only; `'unsafe-inline'` because the app is one
+  HTML file with an inline script), HSTS on HTTPS, `X-Frame-Options: DENY`, `nosniff`, Referrer-Policy,
+  Permissions-Policy (microphone allowed for voice quick-add only), and `X-Robots-Tag: noindex` plus `robots.txt`
+  so the private app stays out of search engines. API responses are `Cache-Control: no-store`.
+- **HTTPS:** plain-HTTP visits (as reported by Railway/Cloudflare via `X-Forwarded-Proto` / `CF-Visitor`) are
+  redirected to `https://`. Localhost is left alone.
+- **Rate limits** (per client IP): password unlock/setup, login, signup and reset — 30 per 15 min; password change,
+  account delete, API token and recovery-code minting — 20 per 15 min; invite joins — 30 per 15 min; staged imports
+  — 10 per 15 min (and at most 50 waiting at once); AI braindump — 40 per hour.
+- **Security log:** failed and successful unlocks/logins, password set/changed/reset, token minting, account
+  deletion, bad invite codes and rate-limit hits are written to the server log as `[security] <event> ip=<hash>`.
+  IPs are HMAC-hashed with a key derived from `JWT_SECRET`; passwords are never logged.
+- **Sessions:** bearer tokens (JWT, 180 days) kept in the browser's localStorage — no cookies, so no CSRF surface.
+  Set `JWT_SECRET` so sessions survive restarts. The service worker never caches `/api/*` responses.
+- `/api/health` only reports server internals (data path, queue sizes, seed) to a signed-in caller.
+
+## Backups (JSON store)
+In JSON mode the server copies `/data/db.json` to `/data/backups/db-YYYY-MM-DD.json` a minute after start and
+every 6 hours, keeping the newest 14 days (`BACKUP_KEEP_DAYS`; `BACKUPS=off` disables). They sit on the same
+Volume, so they guard against bad writes and accidental deletes, not against losing the Volume. To restore: stop
+the service, copy a backup over `/data/db.json`, start it again. Postgres users: use Railway's Postgres backups.
+
 ## Data model
 - **JSON store:** one file `/data/db.json` (in-memory cache + atomic writes) holding users, workspaces, memberships, and invites.
 - **Postgres:** tables `users`, `workspaces`, `memberships`, `invites` (created automatically).
@@ -149,7 +184,7 @@ cd server && npm install && PUBLIC_DIR=.. DATA_DIR=./data node server.js
 
 | Method | Path                              | Auth | Body                   | Returns                         |
 |--------|-----------------------------------|------|------------------------|---------------------------------|
-| GET    | `/api/health`                     | no   | —                      | `{ok,mode}`                     |
+| GET    | `/api/health`                     | no   | —                      | `{ok,mode,ai,site,persistent,features}` (+ `dataDir,stagedImports,seedTasks` when signed in) |
 | POST   | `/api/signup`                     | no   | `{email,password,name}`| `{token,email,name,workspaces}` |
 | POST   | `/api/login`                      | no   | `{email,password}`     | `{token,email,name,workspaces}` |
 | GET    | `/api/me`                         | yes  | —                      | `{email,name,workspaces}`       |

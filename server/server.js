@@ -11,6 +11,7 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { makeStore } from './storage.js';
 import { applyImport } from './importer.js';
+import { scheduleBackups } from './backup.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 8080;
@@ -102,20 +103,86 @@ function asyncH(fn) { return (req, res) => Promise.resolve(fn(req, res)).catch(e
 
 const app = express();
 app.set('trust proxy', 1); // Railway sits behind a proxy; needed so req.ip is the real client address
+app.disable('x-powered-by');
+
+// ---------- Security log ----------
+// Security events go to the server log (Railway → Observability). IPs are hashed with a key derived from
+// JWT_SECRET so repeat offenders can be correlated without storing addresses. Passwords are never logged.
+const IP_KEY = crypto.createHash('sha256').update('taskflow-ip-hash|' + JWT_SECRET).digest();
+const ipHash = (req) => crypto.createHmac('sha256', IP_KEY).update(String(req.ip || '')).digest('hex').slice(0, 16);
+function secLog(event, req, detail) {
+  console.warn(`[security] ${event} ip=${ipHash(req)} ${req.method} ${req.path}${detail ? ' ' + detail : ''}`);
+}
+
+// ---------- HTTPS + security headers ----------
+const fwdProto = (req) => String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+const isHttps = (req) => req.secure || fwdProto(req) === 'https' || /"scheme"\s*:\s*"https"/.test(String(req.headers['cf-visitor'] || ''));
+const cameOverHttp = (req) => fwdProto(req) === 'http' || /"scheme"\s*:\s*"http"/.test(String(req.headers['cf-visitor'] || ''));
+const isLocalHost = (host) => /^(localhost|127\.|\[::1\]|0\.0\.0\.0)/.test(host);
+function contentSecurityPolicy(req) {
+  // The app is one HTML file with an inline <script> and inline styles, so 'unsafe-inline' is required
+  // (a hash would break on every edit of index.html). Everything else is locked to this origin.
+  const host = String(req.headers.host || '');
+  const wsOrigin = /^[a-z0-9.\-:\[\]]+$/i.test(host) ? ` ${isHttps(req) ? 'wss' : 'ws'}://${host}` : '';
+  return [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self'",
+    `connect-src 'self'${wsOrigin}`,
+    "media-src 'self' data: blob:",
+    "worker-src 'self'",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ');
+}
+app.use((req, res, next) => {
+  const host = String(req.headers.host || '');
+  // Railway/Cloudflare terminate TLS and report the visitor's scheme; only redirect visitors that really came
+  // over plain HTTP, so this can never loop behind the proxy. Local dev (localhost) is left alone.
+  if (cameOverHttp(req) && /^[a-z0-9.\-:\[\]]+$/i.test(host) && !isLocalHost(host) && (req.method === 'GET' || req.method === 'HEAD')) {
+    return res.redirect(301, 'https://' + host + req.originalUrl);
+  }
+  res.set('Content-Security-Policy', contentSecurityPolicy(req));
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('X-Frame-Options', 'DENY');
+  res.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.set('Permissions-Policy', 'camera=(), geolocation=(), payment=(), usb=(), microphone=(self)');   // mic: voice quick-add
+  res.set('Cross-Origin-Opener-Policy', 'same-origin');
+  res.set('X-Robots-Tag', 'noindex, nofollow');   // private app: keep it out of search engines
+  if (isHttps(req)) res.set('Strict-Transport-Security', 'max-age=31536000');
+  if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');   // never cache account/task data
+  next();
+});
 
 // Brute-force guard for credential endpoints: N attempts per client IP per window.
 // In-memory and per-process, which is fine for a single Railway instance.
 const RL = new Map(); // key -> [timestamps]
+const RL_LOGGED = new Map(); // key -> when a rate_limited event was last logged (one log line per window)
 function rateLimit(max, windowMs) {
   return (req, res, next) => {
     const now = Date.now(), key = req.ip + ' ' + req.path;
     const hits = (RL.get(key) || []).filter(t => now - t < windowMs);
-    if (hits.length >= max) return res.status(429).json({ error: 'Too many attempts — please wait a few minutes and try again' });
+    if (hits.length >= max) {
+      if (!(now - (RL_LOGGED.get(key) || 0) < windowMs)) { RL_LOGGED.set(key, now); secLog('rate_limited', req, `limit=${max}`); }
+      return res.status(429).json({ error: 'Too many attempts — please wait a few minutes and try again' });
+    }
     hits.push(now); RL.set(key, hits); next();
   };
 }
-setInterval(() => { const now = Date.now(); for (const [k, v] of RL) if (!v.some(t => now - t < 15 * 60 * 1000)) RL.delete(k); }, 5 * 60 * 1000).unref();
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of RL) if (!v.some(t => now - t < 60 * 60 * 1000)) RL.delete(k);
+  for (const [k, t] of RL_LOGGED) if (now - t > 60 * 60 * 1000) RL_LOGGED.delete(k);
+}, 5 * 60 * 1000).unref();
 const authLimit = rateLimit(30, 15 * 60 * 1000);
+const sensitiveLimit = rateLimit(20, 15 * 60 * 1000);   // password change, account delete, token/recovery minting
+const joinLimit = rateLimit(30, 15 * 60 * 1000);        // invite-code guessing
+const aiLimit = rateLimit(40, 60 * 60 * 1000);          // braindump calls cost money (Anthropic API)
 
 // Stripe webhook needs the RAW body for signature verification — mount before express.json().
 app.post('/api/billing/webhook', express.raw({ type: 'application/json' }), asyncH(async (req, res) => {
@@ -157,9 +224,14 @@ function dataDirIsMount() {
 function seedTaskCount() {
   try { const d = JSON.parse(fs.readFileSync(path.join(__dirname, 'seed-import.json'), 'utf8')); return Array.isArray(d.tasks) ? d.tasks.length : null; } catch (e) { return null; }
 }
-app.get('/api/health', asyncH(async (_req, res) => {
-  let staged = 0; try { staged = (await store.listStagedImports()).length; } catch (e) {}
-  res.json({ ok: true, mode: MODE, ai: !!process.env.ANTHROPIC_API_KEY, site: SITE_MODE, persistent: dataDirIsMount(), dataDir: DATA_DIR, stagedImports: staged, seedTasks: seedTaskCount(), features: ['api-tokens', 'import', 'staged-imports', 'password-mode'] });
+app.get('/api/health', asyncH(async (req, res) => {
+  const out = { ok: true, mode: MODE, ai: !!process.env.ANTHROPIC_API_KEY, site: SITE_MODE, persistent: dataDirIsMount(), features: ['api-tokens', 'import', 'staged-imports', 'password-mode'] };
+  // Server internals (paths, queue sizes, seed) are only shown to a signed-in caller.
+  if (auth(req)) {
+    let staged = 0; try { staged = (await store.listStagedImports()).length; } catch (e) {}
+    Object.assign(out, { dataDir: DATA_DIR, stagedImports: staged, seedTasks: seedTaskCount() });
+  }
+  res.json(out);
 }));
 
 // ---------- Single-password mode (default) ----------
@@ -204,15 +276,28 @@ app.post('/api/site/setup', authLimit, asyncH(async (req, res) => {
   const u = await store.createUser({ id: SITE_UID, email: SITE_EMAIL, hash: await bcrypt.hash(password, 10), name: 'Me', recoveryHash: null });
   await seedSiteWorkspace();
   console.log('[site] password set');
+  secLog('site_password_set', req);
   res.json(await siteSession(u));
 }));
 app.post('/api/unlock', authLimit, asyncH(async (req, res) => {
   if (SITE_MODE !== 'password') return res.status(404).json({ error: 'Not in password mode' });
   const u = await siteUser(); if (!u) return res.status(409).json({ error: 'Not set up yet', setup: true });
-  if (!(await bcrypt.compare(String(req.body.password || ''), u.hash))) return res.status(401).json({ error: 'Wrong password' });
+  if (!(await bcrypt.compare(String(req.body.password || ''), u.hash))) { secLog('unlock_failed', req); return res.status(401).json({ error: 'Wrong password' }); }
   await seedSiteWorkspace();   // no-op unless the workspace is empty (e.g. after a data reset)
+  secLog('unlock', req);
   res.json(await siteSession(u));
 }));
+// Optional: SITE_PASSWORD pre-sets the password at boot, so a fresh deploy (or one without a Volume) never
+// shows the "first visitor chooses the password" screen. It never overrides a password that already exists.
+async function ensureSitePassword() {
+  const pw = process.env.SITE_PASSWORD || '';
+  if (SITE_MODE !== 'password' || !pw) return;
+  if (pw.length < 6) return console.warn('[site] SITE_PASSWORD is shorter than 6 characters — ignored');
+  if (await siteUser()) return;
+  await store.createUser({ id: SITE_UID, email: SITE_EMAIL, hash: await bcrypt.hash(pw, 10), name: 'Me', recoveryHash: null });
+  await seedSiteWorkspace();
+  console.log('[site] password set from SITE_PASSWORD');
+}
 // Password mode: what's parked and waiting (so the app can offer it right after unlock)
 app.get('/api/imports/pending', asyncH(async (req, res) => {
   const u = auth(req); if (!u) return res.status(401).json({ error: 'Not authenticated' });
@@ -223,16 +308,18 @@ app.get('/api/imports/pending', asyncH(async (req, res) => {
 }));
 
 // ---------- Personal API token (for scripts / agents importing on your behalf) ----------
-app.post('/api/account/api-token', asyncH(async (req, res) => {
+app.post('/api/account/api-token', sensitiveLimit, asyncH(async (req, res) => {
   const u = auth(req); if (!u) return res.status(401).json({ error: 'Not authenticated' });
   if (u.viaToken) return res.status(403).json({ error: 'Sign in with your password to mint a new API token' });
   const token = 'tfk_' + crypto.randomBytes(24).toString('hex');
   await store.updateUser(u.uid, { apiTokenHash: hashToken(token) });
+  secLog('api_token_minted', req);
   res.json({ token }); // shown once; only the hash is stored
 }));
-app.post('/api/account/api-token/revoke', asyncH(async (req, res) => {
+app.post('/api/account/api-token/revoke', sensitiveLimit, asyncH(async (req, res) => {
   const u = auth(req); if (!u) return res.status(401).json({ error: 'Not authenticated' });
   await store.updateUser(u.uid, { apiTokenHash: null });
+  secLog('api_token_revoked', req);
   res.json({ ok: true });
 }));
 
@@ -245,6 +332,7 @@ app.post('/api/signup', authLimit, asyncH(async (req, res) => {
   // Recovery code: shown to the user exactly once; only its hash is stored.
   const recoveryCode = 'rk-' + crypto.randomBytes(3).toString('hex') + '-' + crypto.randomBytes(3).toString('hex') + '-' + crypto.randomBytes(3).toString('hex');
   const user = await store.createUser({ id: 'u_' + crypto.randomBytes(8).toString('hex'), email, hash: await bcrypt.hash(password, 10), name, recoveryHash: await bcrypt.hash(recoveryCode, 10) });
+  secLog('signup', req);
   res.json({ token: sign(user), email, name: user.name, plan: 'free', recoveryCode, workspaces: await store.listWorkspaces(user.id) });
 }));
 
@@ -252,24 +340,27 @@ app.post('/api/signup', authLimit, asyncH(async (req, res) => {
 app.post('/api/reset-password', authLimit, asyncH(async (req, res) => {
   const email = norm(req.body.email), code = String(req.body.recoveryCode || '').trim(), next = String(req.body.newPassword || '');
   const user = await store.getUserByEmail(email);
-  if (!user || !user.recoveryHash || !(await bcrypt.compare(code, user.recoveryHash))) return res.status(401).json({ error: 'Email or recovery code is wrong' });
+  if (!user || !user.recoveryHash || !(await bcrypt.compare(code, user.recoveryHash))) { secLog('password_reset_failed', req); return res.status(401).json({ error: 'Email or recovery code is wrong' }); }
   if (next.length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters' });
   await store.updateUser(user.id, { hash: await bcrypt.hash(next, 10) });
+  secLog('password_reset', req);
   res.json({ token: sign(user), email, name: user.name, plan: user.plan === 'pro' ? 'pro' : 'free', workspaces: await store.listWorkspaces(user.id) });
 }));
 
 // Regenerate the recovery code (e.g. after using it, or if it was never saved).
-app.post('/api/account/recovery', asyncH(async (req, res) => {
+app.post('/api/account/recovery', sensitiveLimit, asyncH(async (req, res) => {
   const u = auth(req); if (!u) return res.status(401).json({ error: 'Not authenticated' });
   const recoveryCode = 'rk-' + crypto.randomBytes(3).toString('hex') + '-' + crypto.randomBytes(3).toString('hex') + '-' + crypto.randomBytes(3).toString('hex');
   await store.updateUser(u.uid, { recoveryHash: await bcrypt.hash(recoveryCode, 10) });
+  secLog('recovery_code_regenerated', req);
   res.json({ recoveryCode });
 }));
 
 app.post('/api/login', authLimit, asyncH(async (req, res) => {
   const email = norm(req.body.email), password = String(req.body.password || '');
   const user = await store.getUserByEmail(email);
-  if (!user || !(await bcrypt.compare(password, user.hash))) return res.status(401).json({ error: 'Wrong email or password' });
+  if (!user || !(await bcrypt.compare(password, user.hash))) { secLog('login_failed', req); return res.status(401).json({ error: 'Wrong email or password' }); }
+  secLog('login', req);
   res.json({ token: sign(user), email, name: user.name, plan: user.plan === 'pro' ? 'pro' : 'free', workspaces: await store.listWorkspaces(user.id) });
 }));
 
@@ -326,21 +417,23 @@ app.put('/api/account', asyncH(async (req, res) => {
   res.json({ ok: true, name });
 }));
 
-app.post('/api/account/password', asyncH(async (req, res) => {
+app.post('/api/account/password', sensitiveLimit, asyncH(async (req, res) => {
   const u = auth(req); if (!u) return res.status(401).json({ error: 'Not authenticated' });
   const me = await store.getUserById(u.uid);
   const cur = String(req.body.currentPassword || ''), next = String(req.body.newPassword || '');
-  if (!me || !(await bcrypt.compare(cur, me.hash))) return res.status(401).json({ error: 'Current password is wrong' });
+  if (!me || !(await bcrypt.compare(cur, me.hash))) { secLog('password_change_failed', req); return res.status(401).json({ error: 'Current password is wrong' }); }
   if (next.length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters' });
   await store.updateUser(u.uid, { hash: await bcrypt.hash(next, 10) });
+  secLog('password_changed', req);
   res.json({ ok: true });
 }));
 
-app.post('/api/account/delete', asyncH(async (req, res) => {
+app.post('/api/account/delete', sensitiveLimit, asyncH(async (req, res) => {
   const u = auth(req); if (!u) return res.status(401).json({ error: 'Not authenticated' });
   const me = await store.getUserById(u.uid);
-  if (!me || !(await bcrypt.compare(String(req.body.password || ''), me.hash))) return res.status(401).json({ error: 'Password is wrong' });
+  if (!me || !(await bcrypt.compare(String(req.body.password || ''), me.hash))) { secLog('account_delete_failed', req); return res.status(401).json({ error: 'Password is wrong' }); }
   await store.deleteUser(u.uid);
+  secLog('account_deleted', req);
   res.json({ ok: true });
 }));
 
@@ -393,10 +486,13 @@ app.post('/api/workspaces/:id/import', asyncH(async (req, res) => {
 // signed-in member opens https://<app>/?import=CODE and confirms. Nothing is applied without that click.
 const STAGE_TTL = 48 * 60 * 60 * 1000;
 const importCounts = (data) => { const tasks = Array.isArray(data.tasks) ? data.tasks : []; return { projects: (data.projects || []).length, tasks: tasks.length, subtasks: tasks.reduce((a, t) => a + ((t && t.subtasks) || []).length, 0), labels: (data.labels || []).length }; };
+const MAX_PENDING_STAGED = 50;   // unauthenticated endpoint: cap how much can be parked at once
 app.post('/api/imports/stage', rateLimit(10, 15 * 60 * 1000), asyncH(async (req, res) => {
   const body = req.body || {};
   const data = (body.data && typeof body.data === 'object') ? body.data : null;
   if (!data || !Array.isArray(data.tasks)) return res.status(400).json({ error: 'Body must be { data: { tasks: [...] }, replace?, label? }' });
+  try { await store.cleanupStaged(STAGE_TTL); } catch (e) {}
+  if ((await store.listStagedImports()).length >= MAX_PENDING_STAGED) { secLog('staged_import_queue_full', req); return res.status(429).json({ error: 'Too many imports are waiting — apply or let some expire first' }); }
   const code = crypto.randomBytes(8).toString('hex');
   const rec = { data, replace: !!body.replace, label: String(body.label || 'Import').slice(0, 80), createdAt: Date.now(), counts: importCounts(data) };
   await store.stageImport(code, rec);
@@ -466,10 +562,11 @@ app.post('/api/workspaces/:id/delete', asyncH(async (req, res) => {
   await store.deleteWorkspace(req.params.id); broadcast(req.params.id, null, -1); closeRoom(req.params.id); syncSeats(u.uid); res.json({ ok: true });
 }));
 
-app.post('/api/join', asyncH(async (req, res) => {
+app.post('/api/join', joinLimit, asyncH(async (req, res) => {
   const u = auth(req); if (!u) return res.status(401).json({ error: 'Not authenticated' });
   const code = String(req.body.code || '').trim();
   const inv = await store.peekInvite(code);
+  if (!inv) secLog('invite_code_invalid', req);
   const meta = inv ? await store.getWorkspaceMeta(inv.wsId) : null;
   if (BILLING_ON && meta && meta.members >= FREE_MEMBER_LIMIT && (await planOf(meta.ownerId)) !== 'pro')
     return res.status(402).json({ error: `This workspace is at the free plan's ${FREE_MEMBER_LIMIT}-member limit — its owner can upgrade to Pro for unlimited members.`, upgrade: true });
@@ -484,7 +581,7 @@ app.post('/api/join', asyncH(async (req, res) => {
 const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || '';
 const BRAINDUMP_MODEL = process.env.BRAINDUMP_MODEL || 'claude-sonnet-4-6';
 if (!ANTHROPIC_KEY) console.warn('[taskflow] AI braindump disabled — set ANTHROPIC_API_KEY to enable');
-app.post('/api/braindump', asyncH(async (req, res) => {
+app.post('/api/braindump', aiLimit, asyncH(async (req, res) => {
   const u = auth(req); if (!u) return res.status(401).json({ error: 'Sign in to use AI organize' });
   if (!ANTHROPIC_KEY) return res.status(501).json({ error: 'AI not configured on this server — set ANTHROPIC_API_KEY (see BACKEND.md)' });
   const text = String(req.body.text || '').slice(0, 8000);
@@ -510,7 +607,13 @@ app.post('/api/braindump', asyncH(async (req, res) => {
 }));
 
 // static app
-app.use(express.static(PUBLIC_DIR, { extensions: ['html'] }));
+app.use(express.static(PUBLIC_DIR, {
+  extensions: ['html'],
+  setHeaders(res, file) {
+    if (/\.woff2$/.test(file)) res.setHeader('Cache-Control', 'public, max-age=2592000');   // fonts change only with a new file name
+    else if (/(^|[\\/])sw\.js$/.test(file)) res.setHeader('Cache-Control', 'no-cache');    // service worker updates must be seen promptly
+  },
+}));
 app.get('*', (req, res) => { if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'Not found' }); res.sendFile(path.join(PUBLIC_DIR, 'index.html')); });
 
 // realtime
@@ -544,5 +647,7 @@ wss.on('connection', async (ws, req) => {
 
 (async () => {
   try { await store.init(); } catch (e) { console.error('[taskflow] store init failed', e); }
+  try { await ensureSitePassword(); } catch (e) { console.error('[site] SITE_PASSWORD setup failed:', e.message); }
+  if (MODE === 'json') scheduleBackups(DATA_DIR);
   server.listen(PORT, () => console.log(`[taskflow] listening on :${PORT} · mode=${MODE} · data=${DATA_DIR}`));
 })();

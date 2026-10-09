@@ -3,3 +3,18 @@ serve.ps1
 taskflow-site.zip
 deploy/
 .claude/
+
+# Dependencies and runtime data — never commit
+node_modules/
+**/node_modules/
+server/data/
+data/
+*.log
+
+# Secrets and private data — never commit (this repo is public)
+.env
+.env.*
+!.env.example
+server/seed-import.json
+*.pem
+*.key

@@ -1,4 +1,5 @@
-# Caddy static server for Railway. Binds to the port Railway injects via $PORT.
+# Caddy static server (static-only hosting: no accounts/sync). Binds to the port Railway injects via $PORT.
+# The default Railway deploy uses the Dockerfile (Node server) instead; it sends the same headers itself.
 :{$PORT:8777}
 
 root * /usr/share/caddy
@@ -9,9 +10,26 @@ encode gzip
 try_files {path} /index.html
 
 header {
-	# Allow the app to be embedded / opened anywhere; it's a static client app.
-	Cache-Control "public, max-age=300"
+	# Default cache lifetime (the "?" leaves the font/service-worker values below in place).
+	?Cache-Control "public, max-age=300"
+	# Security headers. The app is one HTML file with inline script/styles, hence 'unsafe-inline'.
+	Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; media-src 'self' data: blob:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+	Strict-Transport-Security "max-age=31536000"
+	X-Content-Type-Options "nosniff"
+	X-Frame-Options "DENY"
+	Referrer-Policy "strict-origin-when-cross-origin"
+	Permissions-Policy "camera=(), geolocation=(), payment=(), usb=(), microphone=(self)"
+	Cross-Origin-Opener-Policy "same-origin"
+	# Private app: keep it out of search engines.
+	X-Robots-Tag "noindex, nofollow"
+	-Server
 }
+
+# Fonts never change under the same name; the service worker must always be revalidated.
+@fonts path /fonts/*
+header @fonts Cache-Control "public, max-age=2592000"
+@sw path /sw.js
+header @sw Cache-Control "no-cache"
 
 # Correct MIME type so browsers treat the PWA manifest as installable.
 @manifest path /manifest.webmanifest

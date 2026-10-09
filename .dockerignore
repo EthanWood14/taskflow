@@ -2,6 +2,9 @@ deploy/
 taskflow-site.zip
 serve.ps1
 .claude/
+.git/
+.env
+.env.*
 Caddyfile
 **/node_modules
 **/data

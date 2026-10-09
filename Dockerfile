@@ -6,13 +6,11 @@ WORKDIR /app
 COPY server/package.json ./
 RUN npm install --omit=dev
 
-# Server code
-COPY server/server.js server/storage.js server/importer.js ./
-# Bundled first-run data (applied only when the site workspace is empty)
-COPY server/seed-import.json ./
+# Server code. No task data is baked into the image (the repo is public); see BACKEND.md → "First-run data".
+COPY server/server.js server/storage.js server/importer.js server/backup.js ./
 
 # Static app, served from /app/public
-COPY index.html manifest.webmanifest sw.js ./public/
+COPY index.html manifest.webmanifest sw.js robots.txt ./public/
 
 ENV PUBLIC_DIR=/app/public
 ENV DATA_DIR=/data
