@@ -11,6 +11,7 @@ COPY server/server.js server/storage.js server/importer.js server/backup.js ./
 
 # Static app, served from /app/public
 COPY index.html manifest.webmanifest sw.js robots.txt ./public/
+COPY fonts ./public/fonts/
 
 ENV PUBLIC_DIR=/app/public
 ENV DATA_DIR=/data

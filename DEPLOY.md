@@ -1,7 +1,7 @@
 # Put TaskFlow on the web
 
 TaskFlow's client is a single static file (`index.html`, plus `manifest.webmanifest` and `sw.js` for
-the installable PWA). It hosts anywhere. The optional Node backend in `server/` adds accounts and
+the installable PWA, the self-hosted `fonts/` folder and `robots.txt`). It hosts anywhere. The optional Node backend in `server/` adds accounts and
 cross-device sync; see [BACKEND.md](BACKEND.md).
 
 > Without the backend, your data is stored per-browser in `localStorage`. Each device/browser keeps
@@ -22,6 +22,7 @@ deployment at `taskflow-production-5305.up.railway.app` runs.
 4. **Add a Volume** mounted at `/data` so accounts and tasks survive redeploys.
 5. **Set `JWT_SECRET`** to a long random string so sign-in sessions survive restarts.
    Without it the server picks a new secret on every boot and everyone is signed out.
+   Also set **`SITE_PASSWORD`** (the app password) so a fresh deploy can't be claimed by the first visitor.
 6. **Settings → Networking → Generate Domain** → open the URL on your phone.
 
 Full backend setup, Postgres, Stripe, and the AI braindump are covered in [BACKEND.md](BACKEND.md).
@@ -39,7 +40,9 @@ railway domain             # prints your public URL
 
 ## Static-only hosts (no accounts, no sync)
 
-Upload these three files to any static host: `index.html`, `manifest.webmanifest`, `sw.js`.
+Upload these files to any static host: `index.html`, `manifest.webmanifest`, `sw.js`, `robots.txt` and the
+`fonts/` folder (keep the folder name). The `Caddyfile` shows the security headers to send if your host lets you
+set them.
 
 - **Netlify Drop** — https://app.netlify.com/drop, drag the files onto the page.
 - **Cloudflare Pages** — https://pages.cloudflare.com → *Create a project* → *Direct Upload*.
