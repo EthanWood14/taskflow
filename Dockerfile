@@ -3,8 +3,8 @@ FROM node:20-alpine
 WORKDIR /app
 
 # Install server deps first (better layer caching)
-COPY server/package.json ./
-RUN npm install --omit=dev
+COPY server/package.json server/package-lock.json ./
+RUN npm ci --omit=dev
 
 # Server code. No task data is baked into the image (the repo is public); see BACKEND.md → "First-run data".
 COPY server/server.js server/storage.js server/importer.js server/backup.js ./
